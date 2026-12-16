@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from html import escape
@@ -1420,12 +1421,13 @@ async def railway_vars_cmd(message: Message):
     destinations = await db(storage.list_channels)
     sources = sorted(storage.source_ids())
     backup_chat = await db(storage.get_backup_chat)
+    sfx = os.getenv("BOT_VAR_SUFFIX", "")  # "_2" for the second bot of a multi-bot deploy, "" for bot 1
     lines = []
     if backup_chat:
-        lines.append(f"BACKUP_CHANNEL_ID={backup_chat}")
-    lines.append("DESTINATION_CHAT_IDS=" + ",".join(str(c["chat_id"]) for c in destinations))
+        lines.append(f"BACKUP_CHANNEL_ID{sfx}={backup_chat}")
+    lines.append(f"DESTINATION_CHAT_IDS{sfx}=" + ",".join(str(c["chat_id"]) for c in destinations))
     if sources:
-        lines.append("SOURCE_CHANNEL_IDS=" + ",".join(str(s) for s in sources))
+        lines.append(f"SOURCE_CHANNEL_IDS{sfx}=" + ",".join(str(s) for s in sources))
     await message.answer(
         "<b>Paste these into Railway → Variables</b> once. After any reset or redeploy the bot then finds "
         "these chats by itself (it must still be admin there).\n\n<code>" + "\n".join(lines) + "</code>"
