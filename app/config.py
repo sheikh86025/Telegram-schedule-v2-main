@@ -23,31 +23,23 @@ SOURCE_IDS = {int(x) for x in re.findall(r"-?\d+", os.getenv("SOURCE_CHANNEL_IDS
 SOURCE_IDS.discard(0)
 DATABASE_PATH = os.getenv("DATABASE_PATH", "./data/bot.db")
 
-# How often the scheduler looks for a due destination. 30 s is plenty (fixed times are minute-exact) and light on CPU.
-POLL_SECONDS = _int("POLL_SECONDS", 30, minimum=5, maximum=300)
-BATCH_SIZE = _int("BATCH_SIZE", 12, minimum=1)
-DEFAULT_INTERVAL_MINUTES = _int("DEFAULT_INTERVAL_MINUTES", 200, minimum=1)
+# Posts per batch. Change it at runtime with /batch (saved in the bot's own database).
+DEFAULT_BATCH_SIZE = 12
+DEFAULT_INTERVAL_MINUTES = _int("DEFAULT_INTERVAL_MINUTES", 200, minimum=1)  # change with /setinterval
 POST_DELAY_SECONDS = _int("POST_DELAY_SECONDS", 3, minimum=0)
 
-# Quiet hours: no posts are sent from QUIET_START_HOUR up to (not including) QUIET_END_HOUR.
-# Default: 00:00 - 07:00 India time.
+# Posting window (local time). Default 09:00 - 24:00 India time.
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata"
-QUIET_START_HOUR = _int("QUIET_START_HOUR", 0, minimum=0, maximum=23)
-QUIET_END_HOUR = _int("QUIET_END_HOUR", 7, minimum=0, maximum=23)
+WINDOW_START_HOUR = _int("WINDOW_START_HOUR", 9, minimum=0, maximum=23)
+WINDOW_END_HOUR = _int("WINDOW_END_HOUR", 24, minimum=1, maximum=24)
+if WINDOW_END_HOUR <= WINDOW_START_HOUR:
+    WINDOW_START_HOUR, WINDOW_END_HOUR = 9, 24
 
-# Alerts and reports
-LOW_POST_THRESHOLD = _int("LOW_POST_THRESHOLD", 10, minimum=0)      # 0 = no low-post alert
-DAILY_REPORT_HOUR = _int("DAILY_REPORT_HOUR", 8, minimum=-1, maximum=23)  # local hour; -1 = no daily report
+LOW_POST_THRESHOLD = _int("LOW_POST_THRESHOLD", 10, minimum=0)  # 0 = no low-post alert
 
-# Backup channel copies and snapshot file
-BACKUP_DELAY_SECONDS = _int("BACKUP_DELAY_SECONDS", 3, minimum=1)   # pause between copies (Telegram limits ~20/min)
-AUTO_SNAPSHOT_HOURS = _int("AUTO_SNAPSHOT_HOURS", 24, minimum=0)    # send a snapshot file to the owners; 0 = off
-MAX_RESTORE_RANGE = _int("MAX_RESTORE_RANGE", 20000, minimum=1)
-
-# Auto-detect after a reset: chats the bot should find again by itself
+# Chats that /detect (and each start) adds if the bot can post there
 DESTINATION_IDS = {int(x) for x in re.findall(r"-?\d+", os.getenv("DESTINATION_CHAT_IDS", ""))}
 DESTINATION_IDS.discard(0)
-BACKUP_CHANNEL_ID = _int("BACKUP_CHANNEL_ID", 0)
 
 # Failure alert: DM the admins after this many failed sends in a row for one destination (reminder at most every 6 h)
 FAIL_ALERT_AFTER = _int("FAIL_ALERT_AFTER", 3, minimum=1)

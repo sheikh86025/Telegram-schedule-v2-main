@@ -1,9 +1,14 @@
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from .config import DATABASE_PATH, DEFAULT_INTERVAL_MINUTES, SOURCE_IDS
+from .config import DATABASE_PATH, DEFAULT_BATCH_SIZE, DEFAULT_INTERVAL_MINUTES, SOURCE_IDS
+from . import schedule
+
+# A batch this late at start-up is skipped to its next slot, so channels are not all posted at once.
+LATE_GRACE_MINUTES = 10
 
 # In-memory copies of two small tables, so hot paths never need a database call.
 _SOURCES: set = set(SOURCE_IDS)
@@ -118,11 +123,10 @@ def init_db():
         CREATE TABLE IF NOT EXISTS sources (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, added_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, added_by INTEGER, added_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS send_log (chat_id INTEGER NOT NULL, sent_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS backups (
-            queue_id INTEGER PRIMARY KEY,
-            backup_chat INTEGER NOT NULL,
-            backup_message_id INTEGER NOT NULL,
-            backed_at TEXT NOT NULL
+        CREATE TABLE IF NOT EXISTS inflight (
+            channel_id INTEGER NOT NULL,
+            queue_id INTEGER NOT NULL,
+            PRIMARY KEY(channel_id, queue_id)
         );
         CREATE INDEX IF NOT EXISTS idx_send_log ON send_log(chat_id, sent_at);
         """)
@@ -133,6 +137,7 @@ def init_db():
             ("paused", "INTEGER NOT NULL DEFAULT 0"),
             ("batch_size", "INTEGER"),
             ("force_now", "INTEGER NOT NULL DEFAULT 0"),
+            ("slot", "INTEGER"),
         ))
         _add_missing_columns(db, "queue", (
             ("content_type", "TEXT"),
@@ -151,6 +156,168 @@ def init_db():
         for r in db.execute("SELECT chat_id FROM sources").fetchall():
             _delete_destination(db, int(r["chat_id"]))
         _refresh_caches(db)
+        _upgrade(db)
+        _recover_inflight(db)
+        _assign_missing_slots(db)
+        _reschedule(db, "all", _ago(minutes=LATE_GRACE_MINUTES))
+
+
+def _upgrade(db):
+    """One-time migration from the previous version. Nothing in the library is touched."""
+    if _setting(db, "schema_slots"):
+        return
+    db.execute("UPDATE channels SET batch_size=NULL WHERE batch_size=10")  # old default -> new default (12)
+    db.execute("DELETE FROM settings WHERE key IN ('backup_chat','snapshot_at','snapshot_msg','snapshot_fp','report_date')")
+    _assign_missing_slots(db)
+    _reschedule(db, "all")
+    _put(db, "schema_slots", 1)
+
+
+def _recover_inflight(db):
+    """A restart hit in the middle of a send: it may have arrived, so count it as sent (never post twice)."""
+    for r in db.execute("SELECT channel_id, queue_id FROM inflight").fetchall():
+        _mark_sent(db, r["channel_id"], r["queue_id"])
+
+
+# ------------------------------------------------------- slots and settings
+
+def _default_interval(db) -> int:
+    return int(_setting(db, "interval", DEFAULT_INTERVAL_MINUTES))
+
+
+def _default_batch(db) -> int:
+    return int(_setting(db, "batch_size", DEFAULT_BATCH_SIZE))
+
+
+def default_interval() -> int:
+    with connection() as db:
+        return _default_interval(db)
+
+
+def default_batch() -> int:
+    with connection() as db:
+        return _default_batch(db)
+
+
+def _free_slot(db) -> int:
+    """Lowest unused slot; with more channels than slots, the least shared one."""
+    used = [0] * schedule.SLOT_COUNT
+    for r in db.execute("SELECT slot FROM channels WHERE slot IS NOT NULL"):
+        used[r["slot"] % schedule.SLOT_COUNT] += 1
+    return used.index(min(used))
+
+
+def _natural(row):
+    return row["kind"], [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", row["title"])], row["chat_id"]
+
+
+def _assign_missing_slots(db):
+    rows = db.execute("SELECT chat_id, title, kind FROM channels WHERE slot IS NULL").fetchall()
+    for r in sorted(rows, key=_natural):
+        db.execute("UPDATE channels SET slot=? WHERE chat_id=?", (_free_slot(db), r["chat_id"]))
+
+
+def _next_run(db, row) -> str:
+    now = datetime.now(timezone.utc)
+    for key in (f"times:{row['chat_id']}", "times:all"):
+        times = _setting(db, key)
+        if times is not None:
+            fixed = None if times == "-" else schedule.next_fixed_run(times, now)
+            if fixed:
+                return fixed
+            break
+    return schedule.next_slot_run(row["slot"] % schedule.SLOT_COUNT, row["interval_minutes"], now)
+
+
+def _reschedule(db, target, only_before=None):
+    """Put destinations on their next posting time. only_before: just those overdue since before that moment."""
+    for row in db.execute("SELECT * FROM channels").fetchall():
+        if target != "all" and row["chat_id"] != int(target):
+            continue
+        if only_before and row["next_run"] and row["next_run"] >= only_before:
+            continue
+        db.execute("UPDATE channels SET next_run=? WHERE chat_id=?", (_next_run(db, row), row["chat_id"]))
+
+
+def reschedule(target="all"):
+    with connection() as db:
+        _reschedule(db, target)
+
+
+def reschedule_overdue():
+    """Outside the posting window nothing is sent: move everything overdue to its next posting time."""
+    with connection() as db:
+        _reschedule(db, "all", _now())
+
+
+def set_interval(target, minutes: int) -> int:
+    with connection() as db:
+        if target == "all":
+            _put(db, "interval", minutes)
+        n = _update_all_or_one(db, "interval_minutes=?", (minutes,), target)
+        _reschedule(db, target)
+        return n
+
+
+def set_batch_size(target, size: int) -> int:
+    with connection() as db:
+        if target != "all":
+            return _update_all_or_one(db, "batch_size=?", (size,), target)
+        _put(db, "batch_size", size)
+        return _update_all_or_one(db, "batch_size=?", (None,), "all")
+
+
+def reset_settings() -> int:
+    """Interval, batch size, fixed times and slots back to defaults. Posts, footer, button, pause stay."""
+    with connection() as db:
+        db.execute("DELETE FROM settings WHERE key IN ('interval','batch_size') OR key LIKE 'times:%'")
+        db.execute("UPDATE channels SET interval_minutes=?, batch_size=NULL, slot=NULL", (DEFAULT_INTERVAL_MINUTES,))
+        _assign_missing_slots(db)
+        _reschedule(db, "all")
+        return db.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
+
+
+def set_paused(target, paused: bool) -> int:
+    with connection() as db:
+        n = _update_all_or_one(db, "paused=?", (1 if paused else 0,), target)
+        if not paused:  # a batch missed while paused waits for its next posting time
+            for row in db.execute("SELECT chat_id FROM channels WHERE next_run<?", (_now(),)).fetchall():
+                if target == "all" or row["chat_id"] == int(target):
+                    _reschedule(db, row["chat_id"])
+        return n
+
+
+def next_due_channel(now_iso: str, window_open: bool = True):
+    """A forced batch (/sendnow) goes first at any hour; normal batches only inside the posting window."""
+    with connection() as db:
+        row = db.execute(
+            f"SELECT * FROM channels WHERE force_now<>0 AND {NOT_SOURCE} ORDER BY slot, chat_id LIMIT 1"
+        ).fetchone()
+        if row or not window_open:
+            return row
+        return db.execute(
+            f"SELECT * FROM channels WHERE paused=0 AND {NOT_SOURCE} AND (next_run IS NULL OR next_run<=?) "
+            "ORDER BY COALESCE(next_run,''), slot LIMIT 1",
+            (now_iso,),
+        ).fetchone()
+
+
+def earliest_run():
+    """When the scheduler next has something to do (None: nothing scheduled)."""
+    with connection() as db:
+        return db.execute(f"SELECT MIN(next_run) FROM channels WHERE paused=0 AND {NOT_SOURCE}").fetchone()[0]
+
+
+def claim_post(channel_id: int, queue_id: int) -> bool:
+    """Recorded BEFORE sending. False if this post is already being sent to this destination."""
+    with connection() as db:
+        return db.execute("INSERT OR IGNORE INTO inflight VALUES(?,?)", (channel_id, queue_id)).rowcount == 1
+
+
+def release_post(channel_id: int, queue_id: int):
+    """The send definitely failed: the post may be tried again."""
+    with connection() as db:
+        db.execute("DELETE FROM inflight WHERE channel_id=? AND queue_id=?", (channel_id, queue_id))
 
 
 # ------------------------------------------------------------------ sources
@@ -202,22 +369,33 @@ def register_channel_if_missing(chat_id: int, title: str, kind: str = "channel",
     if is_source(chat_id):
         return
     with connection() as db:
-        db.execute(
-            "INSERT OR IGNORE INTO channels(chat_id,title,interval_minutes,next_run,kind,thread_id) VALUES(?,?,?,?,?,?)",
-            (chat_id, title or str(chat_id), DEFAULT_INTERVAL_MINUTES, _now(), kind, thread_id),
-        )
+        if db.execute("SELECT 1 FROM channels WHERE chat_id=?", (chat_id,)).fetchone():
+            return
+        _insert_destination(db, chat_id, title or str(chat_id), None, kind, thread_id)
 
 
-def add_channel(chat_id: int, title: str, interval_minutes: int, kind: str = "channel", thread_id=None):
+def _insert_destination(db, chat_id, title, interval, kind, thread_id):
+    db.execute(
+        "INSERT INTO channels(chat_id,title,interval_minutes,kind,thread_id,slot) VALUES(?,?,?,?,?,?)",
+        (chat_id, title, interval or _default_interval(db), kind, thread_id, _free_slot(db)),
+    )
+    _reschedule(db, chat_id)
+
+
+def add_channel(chat_id: int, title: str, interval_minutes=None, kind: str = "channel", thread_id=None):
+    """Add or update a destination. A known one keeps its slot, and its interval unless one is given."""
     if is_source(chat_id):
         return
     with connection() as db:
+        if not db.execute("SELECT 1 FROM channels WHERE chat_id=?", (chat_id,)).fetchone():
+            return _insert_destination(db, chat_id, title, interval_minutes, kind, thread_id)
         db.execute(
-            """INSERT INTO channels(chat_id,title,interval_minutes,next_run,kind,thread_id) VALUES(?,?,?,?,?,?)
-               ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,
-                   interval_minutes=excluded.interval_minutes, kind=excluded.kind, thread_id=excluded.thread_id""",
-            (chat_id, title, interval_minutes, _now(), kind, thread_id),
+            "UPDATE channels SET title=?, interval_minutes=COALESCE(?,interval_minutes), kind=?, thread_id=? "
+            "WHERE chat_id=?",
+            (title, interval_minutes, kind, thread_id, chat_id),
         )
+        if interval_minutes:
+            _reschedule(db, chat_id)
 
 
 def _update_all_or_one(db, assignments: str, values: tuple, target) -> int:
@@ -226,23 +404,8 @@ def _update_all_or_one(db, assignments: str, values: tuple, target) -> int:
     return db.execute(f"UPDATE channels SET {assignments} WHERE chat_id=?", values + (int(target),)).rowcount
 
 
-def set_interval(target, minutes: int) -> int:
-    with connection() as db:
-        return _update_all_or_one(db, "interval_minutes=?", (minutes,), target)
-
-
-def set_batch_size(target, size: int) -> int:
-    with connection() as db:
-        return _update_all_or_one(db, "batch_size=?", (size,), target)
-
-
-def set_paused(target, paused: bool) -> int:
-    with connection() as db:
-        return _update_all_or_one(db, "paused=?", (1 if paused else 0,), target)
-
-
 def send_now(target, count=None) -> int:
-    """Start a batch right away, even during quiet hours. count=None -> the normal batch size."""
+    """Start a batch right away, even outside the posting window. count=None -> the normal batch size."""
     with connection() as db:
         return _update_all_or_one(
             db, "next_run=?, paused=0, force_now=?", (_now(), int(count) if count else -1), target
@@ -258,7 +421,7 @@ def list_channels():
     with connection() as db:
         return db.execute(
             f"""SELECT c.*, (SELECT COUNT(*) FROM channel_queue cq WHERE cq.channel_id=c.chat_id) AS pending
-                FROM channels c WHERE c.{NOT_SOURCE} ORDER BY c.kind, c.title"""
+                FROM channels c WHERE c.{NOT_SOURCE} ORDER BY c.slot, c.chat_id"""
         ).fetchall()
 
 
@@ -271,6 +434,7 @@ def _delete_destination(db, chat_id: int):
     db.execute("DELETE FROM channels WHERE chat_id=?", (chat_id,))
     db.execute("DELETE FROM channel_queue WHERE channel_id=?", (chat_id,))
     db.execute("DELETE FROM channel_sent WHERE channel_id=?", (chat_id,))
+    db.execute("DELETE FROM inflight WHERE channel_id=?", (chat_id,))
     keys = ("cycle", "usedalert", "usedalert_at", "lowalert", "footer", "button", "times", "fail", "failalert")
     db.execute(f"DELETE FROM settings WHERE key IN ({','.join('?' * len(keys))})", tuple(f"{k}:{chat_id}" for k in keys))
 
@@ -360,7 +524,7 @@ def delete_post(queue_id: int):
         db.execute("DELETE FROM queue WHERE id=?", (queue_id,))
         db.execute("DELETE FROM channel_queue WHERE queue_id=?", (queue_id,))
         db.execute("DELETE FROM channel_sent WHERE queue_id=?", (queue_id,))
-        db.execute("DELETE FROM backups WHERE queue_id=?", (queue_id,))
+        db.execute("DELETE FROM inflight WHERE queue_id=?", (queue_id,))
 
 
 def _pick_random(db, channel_id: int, exclude_id=None):
@@ -417,32 +581,23 @@ def get_next_post(channel_id: int):
         return row
 
 
+def _mark_sent(db, channel_id: int, queue_id: int):
+    db.execute("DELETE FROM inflight WHERE channel_id=? AND queue_id=?", (channel_id, queue_id))
+    db.execute("DELETE FROM channel_queue WHERE channel_id=? AND queue_id=?", (channel_id, queue_id))
+    db.execute(
+        "INSERT OR REPLACE INTO channel_sent(channel_id,queue_id,sent_at) VALUES(?,?,?)",
+        (channel_id, queue_id, _now()),
+    )
+
+
 def finish_channel_post(channel_id: int, queue_id: int, count_as_sent: bool = True):
     with connection() as db:
-        db.execute("DELETE FROM channel_queue WHERE channel_id=? AND queue_id=?", (channel_id, queue_id))
-        db.execute(
-            "INSERT OR REPLACE INTO channel_sent(channel_id,queue_id,sent_at) VALUES(?,?,?)",
-            (channel_id, queue_id, _now()),
-        )
+        _mark_sent(db, channel_id, queue_id)
         if count_as_sent:
             db.execute("INSERT INTO send_log(chat_id,sent_at) VALUES(?,?)", (channel_id, _now()))
 
 
 # --------------------------------------------------------------- scheduling
-
-def next_due_channel(now_iso: str, quiet: bool = False):
-    """A forced batch (/sendnow) goes first and ignores quiet hours; normal batches wait during quiet hours."""
-    with connection() as db:
-        row = db.execute(
-            f"SELECT * FROM channels WHERE force_now<>0 AND {NOT_SOURCE} ORDER BY chat_id LIMIT 1"
-        ).fetchone()
-        if row or quiet:
-            return row
-        return db.execute(
-            f"SELECT * FROM channels WHERE paused=0 AND {NOT_SOURCE} AND (next_run IS NULL OR next_run<=?) "
-            "ORDER BY COALESCE(next_run,'') LIMIT 1",
-            (now_iso,),
-        ).fetchone()
 
 
 def postpone_channel(channel_id: int, next_run: str):
@@ -558,201 +713,3 @@ def delete_settings(*keys: str):
     with connection() as db:
         for key in keys:
             db.execute("DELETE FROM settings WHERE key=?", (key,))
-
-
-# ------------------------------------------------------------ backup channel
-
-def get_backup_chat():
-    value = get_setting("backup_chat")
-    return int(value) if value else None
-
-
-def set_backup_chat(chat_id):
-    with connection() as db:
-        if chat_id is None:
-            db.execute("DELETE FROM settings WHERE key='backup_chat'")
-        else:
-            _put(db, "backup_chat", chat_id)
-
-
-def get_post(queue_id: int):
-    with connection() as db:
-        return db.execute("SELECT * FROM queue WHERE id=?", (queue_id,)).fetchone()
-
-
-def posts_needing_backup(backup_chat: int):
-    """Library posts that have no copy in the backup channel yet (copies already in it are skipped)."""
-    with connection() as db:
-        return db.execute(
-            """SELECT q.* FROM queue q LEFT JOIN backups b ON b.queue_id=q.id
-               WHERE b.queue_id IS NULL AND q.source_chat_id<>?
-               ORDER BY q.source_chat_id, q.message_id""",
-            (backup_chat,),
-        ).fetchall()
-
-
-def save_backup(queue_id: int, backup_chat: int, backup_message_id: int):
-    with connection() as db:
-        db.execute(
-            "INSERT OR REPLACE INTO backups(queue_id,backup_chat,backup_message_id,backed_at) VALUES(?,?,?,?)",
-            (queue_id, backup_chat, backup_message_id, _now()),
-        )
-
-
-def backup_counts(backup_chat):
-    """(posts with a backup copy, posts that should have one)."""
-    with connection() as db:
-        if backup_chat is None:
-            return 0, db.execute("SELECT COUNT(*) FROM queue").fetchone()[0]
-        total = db.execute("SELECT COUNT(*) FROM queue WHERE source_chat_id<>?", (backup_chat,)).fetchone()[0]
-        done = db.execute(
-            "SELECT COUNT(*) FROM queue q JOIN backups b ON b.queue_id=q.id WHERE q.source_chat_id<>?", (backup_chat,)
-        ).fetchone()[0]
-        return done, total
-
-
-def restore_items(backup_chat: int):
-    """Every post that exists in the backup channel, in order: [(message_id in backup channel, reply_markup_json)]."""
-    with connection() as db:
-        rows = db.execute(
-            """SELECT b.backup_message_id AS mid, q.reply_markup_json AS markup
-               FROM backups b JOIN queue q ON q.id=b.queue_id WHERE b.backup_chat=?
-               UNION ALL
-               SELECT q.message_id AS mid, q.reply_markup_json AS markup FROM queue q WHERE q.source_chat_id=?
-               ORDER BY mid""",
-            (backup_chat, backup_chat),
-        ).fetchall()
-        return [(int(r["mid"]), r["markup"]) for r in rows]
-
-
-def use_backup_copy(queue_id: int) -> bool:
-    """The original of a post is gone: point it at its copy in the backup channel. False if there is no copy."""
-    with connection() as db:
-        row = db.execute(
-            "SELECT backup_chat, backup_message_id FROM backups WHERE queue_id=?", (queue_id,)
-        ).fetchone()
-        if not row:
-            return False
-        db.execute("DELETE FROM backups WHERE queue_id=?", (queue_id,))
-        try:
-            db.execute(
-                "UPDATE queue SET source_chat_id=?, message_id=? WHERE id=?",
-                (row["backup_chat"], row["backup_message_id"], queue_id),
-            )
-        except sqlite3.IntegrityError:  # that copy is already in the library as its own post
-            db.execute("DELETE FROM queue WHERE id=?", (queue_id,))
-            db.execute("DELETE FROM channel_queue WHERE queue_id=?", (queue_id,))
-            db.execute("DELETE FROM channel_sent WHERE queue_id=?", (queue_id,))
-        return True
-
-
-# ---------------------------------------------------------- snapshot file
-
-SNAPSHOT_FORMAT = "scheduler-backup-v1"
-
-
-def export_snapshot() -> dict:
-    """Everything needed to rebuild the bot on a fresh deployment (no media, no tokens)."""
-    with connection() as db:
-        posts = []
-        for r in db.execute(
-            """SELECT q.*, b.backup_chat AS bchat, b.backup_message_id AS bmid
-               FROM queue q LEFT JOIN backups b ON b.queue_id=q.id ORDER BY q.id"""
-        ).fetchall():
-            posts.append({
-                "source_chat_id": r["source_chat_id"], "message_id": r["message_id"], "caption": r["caption"],
-                "entities_json": r["entities_json"], "reply_markup_json": r["reply_markup_json"],
-                "content_type": r["content_type"], "media_group_id": r["media_group_id"],
-                "imported": r["imported"], "backup_chat": r["bchat"], "backup_message_id": r["bmid"],
-            })
-        return {
-            "format": SNAPSHOT_FORMAT,
-            "created_at": _now(),
-            "backup_chat": _setting(db, "backup_chat"),
-            "sources": [dict(r) for r in db.execute("SELECT chat_id, title FROM sources")],
-            "destinations": [
-                dict(r) for r in db.execute(
-                    "SELECT chat_id,title,kind,thread_id,interval_minutes,batch_size,paused FROM channels"
-                )
-            ],
-            "admins": [int(r["user_id"]) for r in db.execute("SELECT user_id FROM admins")],
-            "settings": {
-                r["key"]: r["value"] for r in db.execute(
-                    "SELECT key, value FROM settings WHERE key LIKE 'footer:%' OR key LIKE 'button:%' OR key LIKE 'times:%'"
-                )
-            },
-            "posts": posts,
-        }
-
-
-def import_snapshot(data: dict) -> dict:
-    """Merge a snapshot into this database (nothing existing is overwritten). Destinations are returned for the
-    caller to check and add, because only the bot can tell whether it may post there."""
-    if not isinstance(data, dict) or data.get("format") != SNAPSHOT_FORMAT:
-        raise ValueError("This is not a backup file made by this bot.")
-    summary = {"posts_added": 0, "posts_existing": 0, "sources": 0, "admins": 0, "settings": 0,
-               "destinations": data.get("destinations") or []}
-    with connection() as db:
-        for s in data.get("sources") or []:
-            cur = db.execute(
-                "INSERT OR IGNORE INTO sources(chat_id,title,added_at) VALUES(?,?,?)",
-                (int(s["chat_id"]), str(s.get("title") or s["chat_id"]), _now()),
-            )
-            summary["sources"] += cur.rowcount
-        for uid in data.get("admins") or []:
-            summary["admins"] += db.execute(
-                "INSERT OR IGNORE INTO admins(user_id,added_by,added_at) VALUES(?,?,?)", (int(uid), None, _now())
-            ).rowcount
-        for key, value in (data.get("settings") or {}).items():
-            if key.startswith(("footer:", "button:", "times:")):
-                summary["settings"] += db.execute(
-                    "INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, str(value))
-                ).rowcount
-        if data.get("backup_chat") and _setting(db, "backup_chat") is None:
-            _put(db, "backup_chat", int(data["backup_chat"]))
-
-        for p in data.get("posts") or []:
-            src, mid = int(p["source_chat_id"]), int(p["message_id"])
-            cur = db.execute(
-                """INSERT OR IGNORE INTO queue(source_chat_id,message_id,caption,entities_json,reply_markup_json,
-                                               created_at,content_type,media_group_id,imported)
-                   VALUES(?,?,?,?,?,?,?,?,?)""",
-                (src, mid, p.get("caption"), p.get("entities_json"), p.get("reply_markup_json"), _now(),
-                 p.get("content_type"), p.get("media_group_id"), int(p.get("imported") or 0)),
-            )
-            if cur.rowcount:
-                summary["posts_added"] += 1
-            else:
-                summary["posts_existing"] += 1
-            if p.get("backup_chat") and p.get("backup_message_id"):
-                row = db.execute("SELECT id FROM queue WHERE source_chat_id=? AND message_id=?", (src, mid)).fetchone()
-                if row:
-                    db.execute(
-                        "INSERT OR IGNORE INTO backups(queue_id,backup_chat,backup_message_id,backed_at) VALUES(?,?,?,?)",
-                        (row["id"], int(p["backup_chat"]), int(p["backup_message_id"]), _now()),
-                    )
-        for r in db.execute("SELECT chat_id FROM sources").fetchall():
-            _delete_destination(db, int(r["chat_id"]))
-        _refresh_caches(db)
-    return summary
-
-
-def state_fingerprint() -> str:
-    """Cheap summary of everything a snapshot holds; changes whenever that data changes."""
-    with connection() as db:
-        parts = [
-            tuple(db.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM queue").fetchone()),
-            tuple(db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(chat_id),0), COALESCE(SUM(interval_minutes),0), COALESCE(SUM(paused),0), "
-                "COALESCE(SUM(COALESCE(batch_size,0)),0), COALESCE(SUM(COALESCE(thread_id,0)),0) FROM channels"
-            ).fetchone()),
-            tuple(db.execute("SELECT COUNT(*), COALESCE(SUM(chat_id),0) FROM sources").fetchone()),
-            tuple(db.execute("SELECT COUNT(*), COALESCE(SUM(user_id),0) FROM admins").fetchone()),
-            tuple(db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(value)),0) FROM settings "
-                "WHERE key LIKE 'footer:%' OR key LIKE 'button:%' OR key LIKE 'times:%'"
-            ).fetchone()),
-            tuple(db.execute("SELECT COUNT(*), COALESCE(MAX(backup_message_id),0) FROM backups").fetchone()),
-            _setting(db, "backup_chat"),
-        ]
-        return repr(parts)
